@@ -846,6 +846,35 @@ int twentyMB = 20 * 1024 * 1024;
     XCTAssertEqualObjects(files[@"toLate"], [@"late" dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
+- (void)testHardLinksLeadEntriesAtThePathOfALink {
+
+    // a file at the path of a link is written to where the link leads, if the folder for it is there
+    NSString *archivePath = [self _archiveNamed:@"HardLinksEntryAtLink" withEntries:@[
+        @[@"folder/old.txt", @"old"],
+        @[@"toOld", @"->", @"folder/old.txt"],
+        @[@"toOld", @"new"],
+        @[@"toNew", @"->", @"folder/new.txt"],
+        @[@"toNew", @"created"],
+        @[@"toNowhere", @"->", @"missing/file.txt"],
+        @[@"toNowhere", @"lost"],
+        @[@"toFolder", @"->", @"folder"],
+        @[@"toFolder/", @""],
+        @[@"toMissingFolder", @"->", @"other"],
+        @[@"toMissingFolder/", @""],
+        @[@"after.txt", @"after"],
+    ]];
+    NSDictionary<NSString *, id> *files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksEntryAtLink"];
+
+    XCTAssertEqualObjects(files[@"folder/old.txt"], [@"new" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"toOld"], [@"new" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"folder/new.txt"], [@"created" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"toNew"], [@"created" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertNil(files[@"missing"]);
+    XCTAssertNil(files[@"other"]);
+    XCTAssertEqualObjects(files[@"toFolder/old.txt"], [@"new" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"after.txt"], [@"after" dataUsingEncoding:NSUTF8StringEncoding]);
+}
+
 - (void)testHardLinksKeepEarlierLinkWhenNotOverwriting {
 
     // without overwriting, the first of two links at one path stays
@@ -866,6 +895,17 @@ int twentyMB = 20 * 1024 * 1024;
     files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksNoOverwrite" overwrite:YES];
     XCTAssertEqualObjects(files[@"alias"], [@"b" dataUsingEncoding:NSUTF8StringEncoding]);
     XCTAssertEqualObjects(files[@"toFolder"], [@"a" dataUsingEncoding:NSUTF8StringEncoding]);
+
+    // The first link also stays while its target is not there yet. (With symbolic links, the second link
+    // cannot be created then, and the unzip fails.)
+    archivePath = [self _archiveNamed:@"HardLinksNoOverwriteEarly" withEntries:@[
+        @[@"b.txt", @"b"],
+        @[@"alias", @"->", @"later.txt"],
+        @[@"alias", @"->", @"b.txt"],
+        @[@"later.txt", @"later"],
+    ]];
+    NSString *outputPath = [self _unzipArchive:archivePath named:@"HardLinksNoOverwriteEarly" withHardLinks:YES overwrite:NO];
+    XCTAssertEqualObjects([[NSFileManager defaultManager] contentsAtPath:[outputPath stringByAppendingPathComponent:@"alias"]], [@"later" dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
 - (void)testHardLinksForgetLinksInsideAFolderThatALinkReplaces {

@@ -555,6 +555,22 @@ static NSString *const _linksOfOuterArchiveKey = @"SSZipArchiveLinksOfOuterArchi
                     success = NO;
                     break;
                 }
+                if (resolvedPath != nil && !leadsOutside && !fileIsSymbolicLink) {
+                    NSString *pathOfEntry = [self _pathByResolvingPath:fullPath
+                                                          throughLinks:deferredLinkTargets
+                                                       withinDirectory:entriesDirectory
+                                                followingLastComponent:NO];
+                    if (pathOfEntry != nil && deferredLinkTargets[pathOfEntry] != nil) {
+                        // The entry is at the path of a link. A file is only written through a link into a
+                        // folder that is there, and a folder at the path of a link is the folder the link
+                        // leads to, or nothing.
+                        NSString *folderPath = isDirectory ? resolvedPath : resolvedPath.stringByDeletingLastPathComponent;
+                        BOOL isFolder = NO;
+                        if (![fileManager fileExistsAtPath:folderPath isDirectory:&isFolder] || !isFolder) {
+                            resolvedPath = nil;
+                        }
+                    }
+                }
                 if (resolvedPath == nil || leadsOutside) {
                     // Nothing is written outside of the destination. Where the path leads nowhere (a loop
                     // of links, ".." after a folder that is not there), it could not be written through
@@ -841,12 +857,15 @@ static NSString *const _linksOfOuterArchiveKey = @"SSZipArchiveLinksOfOuterArchi
                                                   withinDirectory:entriesDirectory
                                            followingLastComponent:NO] ?: fullPath;
                         }
-                        // a later link at the same path replaces the earlier one
-                        [deferredLinkPaths removeObject:linkPath];
-                        [deferredLinkPaths addObject:linkPath];
-                        // "/" at the end of the target asks for a folder; composing the full path dropped it
-                        BOOL targetLostSlash = [destinationPath hasSuffix:@"/"] && ![symlinkFullDestinationPath hasSuffix:@"/"];
-                        deferredLinkTargets[linkPath] = targetLostSlash ? [symlinkFullDestinationPath stringByAppendingString:@"/"] : symlinkFullDestinationPath;
+                        // A later link at the same path replaces the earlier one. Without overwriting, the
+                        // earlier one stays, also while what it points to is not there yet.
+                        if (overwrite || deferredLinkTargets[linkPath] == nil) {
+                            [deferredLinkPaths removeObject:linkPath];
+                            [deferredLinkPaths addObject:linkPath];
+                            // "/" at the end of the target asks for a folder; composing the full path dropped it
+                            BOOL targetLostSlash = [destinationPath hasSuffix:@"/"] && ![symlinkFullDestinationPath hasSuffix:@"/"];
+                            deferredLinkTargets[linkPath] = targetLostSlash ? [symlinkFullDestinationPath stringByAppendingString:@"/"] : symlinkFullDestinationPath;
+                        }
                         symlinkError = 0;
                     }
 #else
