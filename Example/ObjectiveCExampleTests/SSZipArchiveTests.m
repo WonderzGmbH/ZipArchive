@@ -568,6 +568,240 @@ int twentyMB = 20 * 1024 * 1024;
     XCTAssertNil([[NSFileManager defaultManager] attributesOfItemAtPath:link error:nil], @"A link to a target outside of the destination should be left out.");
 }
 
+- (void)testHardLinksResolveParentDirectoryOfFolderLinkLikeSymbolicLinks {
+
+    // "alias/.." is the folder above the target of alias, not the folder above alias
+    NSString *archivePath = [self _archiveNamed:@"HardLinksParentOfFolderLink" withEntries:@[
+        @[@"real/nested/inner.txt", @"inner"],
+        @[@"real/file.txt", @"right"],
+        @[@"file.txt", @"wrong"],
+        @[@"alias", @"->", @"real/nested"],
+        @[@"second", @"->", @"alias/../file.txt"],
+        @[@"third", @"->", @"alias/inner.txt"],
+    ]];
+    NSDictionary<NSString *, id> *files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksParentOfFolderLink"];
+
+    XCTAssertEqualObjects(files[@"second"], [@"right" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"third"], [@"inner" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"alias/inner.txt"], [@"inner" dataUsingEncoding:NSUTF8StringEncoding]);
+}
+
+- (void)testHardLinksKeepEntriesBelowFolderLink {
+
+    // entries below a link to a folder are written into that folder
+    NSString *archivePath = [self _archiveNamed:@"HardLinksEntriesBelowFolderLink" withEntries:@[
+        @[@"real/seed.txt", @"seed"],
+        @[@"alias", @"->", @"real"],
+        @[@"alias/new.txt", @"new"],
+        @[@"alias/sub/deep.txt", @"deep"],
+        @[@"alias/sub/link", @"->", @"../seed.txt"],
+    ]];
+    NSDictionary<NSString *, id> *files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksEntriesBelowFolderLink"];
+
+    for (NSString *folder in @[@"real", @"alias"]) {
+        XCTAssertEqualObjects(files[[folder stringByAppendingPathComponent:@"seed.txt"]], [@"seed" dataUsingEncoding:NSUTF8StringEncoding], @"%@", folder);
+        XCTAssertEqualObjects(files[[folder stringByAppendingPathComponent:@"new.txt"]], [@"new" dataUsingEncoding:NSUTF8StringEncoding], @"%@", folder);
+        XCTAssertEqualObjects(files[[folder stringByAppendingPathComponent:@"sub/deep.txt"]], [@"deep" dataUsingEncoding:NSUTF8StringEncoding], @"%@", folder);
+        XCTAssertEqualObjects(files[[folder stringByAppendingPathComponent:@"sub/link"]], [@"seed" dataUsingEncoding:NSUTF8StringEncoding], @"%@", folder);
+    }
+}
+
+- (void)testHardLinksKeepFolderLinkToFolderWithLinkLoop {
+
+    // a loop of links inside a folder does not keep a link to that folder from being created
+    NSString *archivePath = [self _archiveNamed:@"HardLinksFolderWithLinkLoop" withEntries:@[
+        @[@"folder/file.txt", @"file"],
+        @[@"folder/a", @"->", @"b"],
+        @[@"folder/b", @"->", @"a"],
+        @[@"folder/dangling", @"->", @"missing.txt"],
+        @[@"alias", @"->", @"folder"],
+        @[@"aliasOfAlias", @"->", @"alias"],
+    ]];
+    NSDictionary<NSString *, id> *files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksFolderWithLinkLoop"];
+
+    XCTAssertEqualObjects(files[@"alias/file.txt"], [@"file" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"aliasOfAlias/file.txt"], [@"file" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertNil(files[@"alias/a"]);
+    XCTAssertNil(files[@"folder/a"]);
+}
+
+- (void)testHardLinksGiveTheSameFilesAsSymbolicLinks {
+
+    NSString *archivePath = [self _archiveNamed:@"HardLinksMixed" withEntries:@[
+        @[@"a/1.txt", @"1"],
+        @[@"a/b/2.txt", @"2"],
+        @[@"toFile", @"->", @"a/1.txt"],
+        @[@"toFolder", @"->", @"a/b"],
+        @[@"toFolder/3.txt", @"3"],
+        @[@"toToFolder", @"->", @"toFolder"],
+        @[@"toToFolder/4.txt", @"4"],
+        @[@"deep/aboveFolderLink", @"->", @"../toFolder/../1.txt"],
+        @[@"a/b/back", @"->", @"../../toFile"],
+        @[@"early", @"->", @"late/5.txt"],
+        @[@"late/5.txt", @"5"],
+        @[@"c", @"->", @"a"],
+        @[@"c/b/6.txt", @"6"],
+        @[@"c/b/inner", @"->", @"2.txt"],
+        @[@"toFile", @"->", @"a/b/2.txt"],
+    ]];
+    NSDictionary<NSString *, id> *files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksMixed"];
+
+    NSDictionary<NSString *, NSString *> *expectedFiles = @{
+        @"toFile": @"2", @"a/b/3.txt": @"3", @"toFolder/4.txt": @"4", @"toToFolder/2.txt": @"2",
+        @"deep/aboveFolderLink": @"1", @"toFolder/back": @"2", @"early": @"5",
+        @"a/b/6.txt": @"6", @"c/b/back": @"2", @"toToFolder/inner": @"2", @"c/1.txt": @"1",
+    };
+    for (NSString *name in expectedFiles) {
+        XCTAssertEqualObjects(files[name], [expectedFiles[name] dataUsingEncoding:NSUTF8StringEncoding], @"%@", name);
+    }
+
+    // unzipping into the same folder again gives the same files
+    NSString *outputPath = [self _cachesPath:@"HardLinksMixedHardLinks"];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:YES];
+    NSError *error = nil;
+    BOOL success = [SSZipArchive unzipFileAtPath:archivePath toDestination:outputPath overwrite:YES password:nil error:&error];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:NO];
+    XCTAssertTrue(success, @"second unzip failure");
+    XCTAssertNil(error);
+    NSMutableDictionary<NSString *, id> *filesOfSecondUnzip = [NSMutableDictionary dictionary];
+    [self _addFilesOfFolder:outputPath relativePath:@"" depth:0 toFiles:filesOfSecondUnzip];
+    XCTAssertEqualObjects(filesOfSecondUnzip, files);
+}
+
+- (void)testHardLinksLeaveOutFolderLinksThatWouldContainThemselves {
+
+    // as symbolic links these folders have no end: "dir/up/dir/up/...", "d/x/y/x/y/..."
+    NSString *archivePath = [self _archiveNamed:@"HardLinksEndlessFolders" withEntries:@[
+        @[@"dir/file.txt", @"file"],
+        @[@"dir/up", @"->", @".."],
+        @[@"dir/same", @"->", @"."],
+        @[@"d/x", @"->", @"../e"],
+        @[@"e/y", @"->", @"../d"],
+        @[@"e/f.txt", @"f"],
+        @[@"d/g.txt", @"g"],
+        @[@"plain", @"->", @"dir/file.txt"],
+        @[@"toDir", @"->", @"dir"],
+        @[@"toE", @"->", @"e"],
+        @[@"toToE", @"->", @"toE"],
+    ]];
+    NSString *outputPath = [self _unzipArchive:archivePath named:@"HardLinksEndlessFolders" withHardLinks:YES];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+
+    for (NSString *name in @[@"dir/up", @"dir/same", @"d/x", @"e/y", @"toDir/up", @"toDir/same", @"toE/y", @"toToE/y"]) {
+        XCTAssertNil([fileManager attributesOfItemAtPath:[outputPath stringByAppendingPathComponent:name] error:nil], @"%@ should be left out", name);
+    }
+    // the links to these folders are there, without the links that were left out
+    NSDictionary<NSString *, NSString *> *expectedFiles = @{
+        @"plain": @"file", @"dir/file.txt": @"file", @"toDir/file.txt": @"file",
+        @"e/f.txt": @"f", @"toE/f.txt": @"f", @"toToE/f.txt": @"f", @"d/g.txt": @"g",
+    };
+    for (NSString *name in expectedFiles) {
+        XCTAssertEqualObjects([fileManager contentsAtPath:[outputPath stringByAppendingPathComponent:name]], [expectedFiles[name] dataUsingEncoding:NSUTF8StringEncoding], @"%@", name);
+    }
+    XCTAssertEqualObjects([fileManager attributesOfItemAtPath:[outputPath stringByAppendingPathComponent:@"toE"] error:nil][NSFileType], NSFileTypeDirectory);
+}
+
+- (void)testHardLinksForLongLinkChainAreCreatedQuickly {
+
+    // took 336 s for 1000 links when every link waited for the one before it, with a rising cost per link
+    NSUInteger count = 500;
+    NSMutableArray<NSArray<NSString *> *> *entries = [NSMutableArray arrayWithObject:@[@"target.txt", @"target"]];
+    for (NSUInteger index = 0; index < count; index++) {
+        NSString *target = index == 0 ? @"target.txt" : [NSString stringWithFormat:@"link%04lu", (unsigned long)(index - 1)];
+        [entries addObject:@[[NSString stringWithFormat:@"link%04lu", (unsigned long)index], @"->", target]];
+    }
+    NSString *archivePath = [self _archiveNamed:@"HardLinksLongChain" withEntries:entries];
+
+    NSDate *start = [NSDate date];
+    [self _unzipArchive:archivePath named:@"HardLinksLongChainTimed" withHardLinks:YES];
+    NSTimeInterval duration = -[start timeIntervalSinceNow];
+    XCTAssertLessThan(duration, 10, @"unzipping %lu links took %.1f s", (unsigned long)count, duration);
+
+    // the file system follows 32 symbolic links at most, so only the start of the chain can be opened
+    NSDictionary<NSString *, id> *files = [self _filesOfArchiveUnzippedWithHardLinks:archivePath named:@"HardLinksLongChain"];
+    XCTAssertEqualObjects(files[@"link0000"], [@"target" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects(files[@"link0020"], [@"target" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertNil(files[@"link0499"]);
+}
+
+#pragma mark - Hard link helpers
+
+/// Writes an archive with the given entries in their order: @[name, content] is a file, @[name, @"->", target] a symbolic link.
+- (NSString *)_archiveNamed:(NSString *)name withEntries:(NSArray<NSArray<NSString *> *> *)entries {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *folder = [self _cachesPath:[name stringByAppendingString:@"Archive"]];
+    NSString *archivePath = [folder stringByAppendingPathComponent:@"archive.zip"];
+    NSString *linkPath = [folder stringByAppendingPathComponent:@"link"];
+    [fileManager removeItemAtPath:archivePath error:nil];
+
+    SSZipArchive *archive = [[SSZipArchive alloc] initWithPath:archivePath];
+    XCTAssertTrue([archive open]);
+    for (NSArray<NSString *> *entry in entries) {
+        if (entry.count == 3) {
+            unlink(linkPath.fileSystemRepresentation);
+            XCTAssertTrue([fileManager createSymbolicLinkAtPath:linkPath withDestinationPath:entry[2] error:nil]);
+            XCTAssertTrue([archive writeSymlinkFileAtPath:linkPath withFileName:entry[0] compressionLevel:-1 password:nil AES:NO], @"%@", entry[0]);
+        } else {
+            XCTAssertTrue([archive writeData:[entry[1] dataUsingEncoding:NSUTF8StringEncoding] filename:entry[0] withPassword:nil], @"%@", entry[0]);
+        }
+    }
+    unlink(linkPath.fileSystemRepresentation);
+    XCTAssertTrue([archive close]);
+    return archivePath;
+}
+
+/// Unzips into an empty folder, with symbolic links or with hard links in their place.
+- (NSString *)_unzipArchive:(NSString *)archivePath named:(NSString *)name withHardLinks:(BOOL)withHardLinks {
+    NSString *outputPath = [self _cachesPath:[name stringByAppendingString:withHardLinks ? @"HardLinks" : @"SymbolicLinks"]];
+    [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
+
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:withHardLinks];
+    NSError *error = nil;
+    BOOL success = [SSZipArchive unzipFileAtPath:archivePath toDestination:outputPath overwrite:YES password:nil error:&error];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:NO];
+    XCTAssertTrue(success, @"unzip failure (%@)", withHardLinks ? @"hard links" : @"symbolic links");
+    XCTAssertNil(error);
+    return outputPath;
+}
+
+/// Unzips the archive with hard links and with symbolic links, expects the same files in both folders
+/// and returns them: relative path to content, as the file system resolves the paths.
+- (NSDictionary<NSString *, id> *)_filesOfArchiveUnzippedWithHardLinks:(NSString *)archivePath named:(NSString *)name {
+    NSMutableDictionary<NSString *, id> *withSymbolicLinks = [NSMutableDictionary dictionary];
+    [self _addFilesOfFolder:[self _unzipArchive:archivePath named:name withHardLinks:NO] relativePath:@"" depth:0 toFiles:withSymbolicLinks];
+    NSMutableDictionary<NSString *, id> *withHardLinks = [NSMutableDictionary dictionary];
+    NSString *hardLinksPath = [self _unzipArchive:archivePath named:name withHardLinks:YES];
+    [self _addFilesOfFolder:hardLinksPath relativePath:@"" depth:0 toFiles:withHardLinks];
+
+    XCTAssertGreaterThan(withSymbolicLinks.count, (NSUInteger)0);
+    XCTAssertEqualObjects(withHardLinks, withSymbolicLinks, @"hard links should give the same files as symbolic links");
+    for (NSString *path in [[NSFileManager defaultManager] subpathsAtPath:hardLinksPath]) {
+        NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:[hardLinksPath stringByAppendingPathComponent:path] error:nil];
+        XCTAssertNotEqualObjects(attributes[NSFileType], NSFileTypeSymbolicLink, @"%@", path);
+    }
+    return withHardLinks;
+}
+
+- (void)_addFilesOfFolder:(NSString *)folder relativePath:(NSString *)relativePath depth:(NSUInteger)depth toFiles:(NSMutableDictionary<NSString *, id> *)files {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSString *name in [fileManager contentsOfDirectoryAtPath:folder error:nil]) {
+        NSString *path = [folder stringByAppendingPathComponent:name];
+        NSString *relative = relativePath.length ? [relativePath stringByAppendingPathComponent:name] : name;
+        BOOL isDirectory = NO;
+        if (![fileManager fileExistsAtPath:path isDirectory:&isDirectory]) {
+            continue; // a link without target or a loop of links
+        }
+        if (isDirectory) {
+            files[relative] = @"folder";
+            if (depth < 8) {
+                [self _addFilesOfFolder:path relativePath:relative depth:depth + 1 toFiles:files];
+            }
+        } else {
+            files[relative] = [fileManager contentsAtPath:path] ?: [NSData data];
+        }
+    }
+}
+
 #endif
 
 - (void)testUnzippingWithUnicodeFilenameInside {
