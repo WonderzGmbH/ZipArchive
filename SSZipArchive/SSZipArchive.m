@@ -53,6 +53,10 @@ static BOOL _alwaysCreatesHardLinksInsteadOfSymbolicLinks = NO;
 
 // The number of symbolic links the file system follows while it resolves one path (MAXSYMLINKS).
 static const NSInteger _maximumLinksInPath = 32;
+
+// Under this key of the thread's dictionary, the unzipping of an archive hands the links it will create as
+// hard links on to the call that unzips an archive inside of that archive.
+static NSString *const _linksOfOuterArchiveKey = @"SSZipArchiveLinksOfOuterArchive";
 #endif
 
 @implementation SSZipArchive
@@ -432,6 +436,18 @@ static const NSInteger _maximumLinksInPath = 32;
     // The destination as the paths of the entries spell it: without the "/x" of an entry "x"
     NSString *entriesDirectory = [destination stringByAppendingPathComponent:@"x"];
     entriesDirectory = entriesDirectory.length > 2 ? [entriesDirectory substringToIndex:entriesDirectory.length - 2] : @"/";
+    // An archive inside of an archive is unzipped by a call from this method, and that call takes over the
+    // links and the destination of the outer archive: an entry of the inner archive can lead through a link
+    // of the outer one, and a link of the inner archive to an entry of the outer one. The links are
+    // created when the outermost archive is unzipped.
+    NSMutableDictionary *threadDictionary = [NSThread currentThread].threadDictionary;
+    NSDictionary<NSString *, id> *linksOfOuterArchive = threadDictionary[_linksOfOuterArchiveKey];
+    if (linksOfOuterArchive != nil) {
+        [threadDictionary removeObjectForKey:_linksOfOuterArchiveKey];
+        deferredLinkPaths = linksOfOuterArchive[@"paths"];
+        deferredLinkTargets = linksOfOuterArchive[@"targets"];
+        entriesDirectory = linksOfOuterArchive[@"directory"];
+    }
 #endif
     do {
         currentFileNumber++;
@@ -624,6 +640,29 @@ static const NSInteger _maximumLinksInPath = 32;
                     if (fp) {
                         fclose(fp);
                         
+#if TARGET_OS_TV
+                        BOOL unzippedNestedArchive = NO;
+                        if (nestedZipLevel && [fullPath.pathExtension.lowercaseString isEqualToString:@"zip"]) {
+                            // hand the links on to the call that unzips the inner archive
+                            [NSThread currentThread].threadDictionary[_linksOfOuterArchiveKey] = @{@"paths": deferredLinkPaths,
+                                                                                                    @"targets": deferredLinkTargets,
+                                                                                                    @"directory": entriesDirectory};
+                            unzippedNestedArchive = [self unzipFileAtPath:fullPath
+                                                            toDestination:fullPath.stringByDeletingLastPathComponent
+                                                       preserveAttributes:preserveAttributes
+                                                                overwrite:overwrite
+                                                      symlinksValidWithin:symlinksValidWithin
+                                                           nestedZipLevel:nestedZipLevel - 1
+                                                                 password:password
+                                                                    error:nil
+                                                                 delegate:nil
+                                                          progressHandler:nil
+                                                        completionHandler:nil];
+                            // in case the call ended before it took them over
+                            [[NSThread currentThread].threadDictionary removeObjectForKey:_linksOfOuterArchiveKey];
+                        }
+                        if (unzippedNestedArchive) {
+#else
                         if (nestedZipLevel
                             && [fullPath.pathExtension.lowercaseString isEqualToString:@"zip"]
                             && [self unzipFileAtPath:fullPath
@@ -637,6 +676,7 @@ static const NSInteger _maximumLinksInPath = 32;
                                             delegate:nil
                                      progressHandler:nil
                                    completionHandler:nil]) {
+#endif
                             [directoriesModificationDates removeLastObject];
                             [[NSFileManager defaultManager] removeItemAtPath:fullPath error:nil];
                         } else if (preserveAttributes) {
@@ -804,7 +844,9 @@ static const NSInteger _maximumLinksInPath = 32;
                         // a later link at the same path replaces the earlier one
                         [deferredLinkPaths removeObject:linkPath];
                         [deferredLinkPaths addObject:linkPath];
-                        deferredLinkTargets[linkPath] = symlinkFullDestinationPath;
+                        // "/" at the end of the target asks for a folder; composing the full path dropped it
+                        BOOL targetLostSlash = [destinationPath hasSuffix:@"/"] && ![symlinkFullDestinationPath hasSuffix:@"/"];
+                        deferredLinkTargets[linkPath] = targetLostSlash ? [symlinkFullDestinationPath stringByAppendingString:@"/"] : symlinkFullDestinationPath;
                         symlinkError = 0;
                     }
 #else
@@ -851,7 +893,7 @@ static const NSInteger _maximumLinksInPath = 32;
     unzClose(zip);
     
 #if TARGET_OS_TV
-    if (success && deferredLinkPaths.count > 0) {
+    if (success && linksOfOuterArchive == nil && deferredLinkPaths.count > 0) {
         NSError *hardLinkError = nil;
         if (![self _createHardLinksForLinkPaths:deferredLinkPaths targets:deferredLinkTargets withinDirectory:entriesDirectory overwrite:overwrite error:&hardLinkError]) {
             success = NO;
@@ -1315,10 +1357,13 @@ static const NSInteger _maximumLinksInPath = 32;
                      followingLastComponent:(BOOL)followingLastComponent
 {
     NSInteger remainingLinks = _maximumLinksInPath;
-    return [self _pathByResolvingPath:path throughLinks:links withinDirectory:directory followingLastComponent:followingLastComponent remainingLinks:&remainingLinks];
+    return [self _pathByResolvingPath:path isTargetOfLink:NO throughLinks:links withinDirectory:directory followingLastComponent:followingLastComponent remainingLinks:&remainingLinks];
 }
 
+/// A target of a link that ends with "/" or "/." asks for a folder; the path of an entry does not, because
+/// the entry of a folder ends that way before the folder is there.
 + (nullable NSString *)_pathByResolvingPath:(NSString *)path
+                             isTargetOfLink:(BOOL)isTargetOfLink
                                throughLinks:(NSDictionary<NSString *, NSString *> *)links
                             withinDirectory:(NSString *)directory
                      followingLastComponent:(BOOL)followingLastComponent
@@ -1337,6 +1382,7 @@ static const NSInteger _maximumLinksInPath = 32;
     while (lastIndex >= 0 && (components[lastIndex].length == 0 || [components[lastIndex] isEqualToString:@"."])) {
         lastIndex--;
     }
+    BOOL asksForFolder = isTargetOfLink && lastIndex >= 0 && lastIndex < (NSInteger)components.count - 1;
     for (NSInteger index = 0; index <= lastIndex; index++) {
         NSString *component = components[index];
         if (component.length == 0 || [component isEqualToString:@"."]) {
@@ -1352,7 +1398,8 @@ static const NSInteger _maximumLinksInPath = 32;
             continue;
         }
         resolvedPath = [resolvedPath stringByAppendingPathComponent:component];
-        if (index == lastIndex && !followingLastComponent) {
+        BOOL isLastComponent = index == lastIndex && !asksForFolder;
+        if (isLastComponent && !followingLastComponent) {
             break;
         }
         NSString *target = links[resolvedPath];
@@ -1361,17 +1408,23 @@ static const NSInteger _maximumLinksInPath = 32;
             if (*remainingLinks < 0) {
                 return nil;
             }
-            resolvedPath = [self _pathByResolvingPath:target throughLinks:links withinDirectory:directory followingLastComponent:YES remainingLinks:remainingLinks];
+            resolvedPath = [self _pathByResolvingPath:target isTargetOfLink:YES throughLinks:links withinDirectory:directory followingLastComponent:YES remainingLinks:remainingLinks];
             if (resolvedPath == nil) {
                 return nil;
             }
-            if (index < lastIndex) {
+            if (!isLastComponent) {
                 // the path only leads on through a link to a folder that is there
                 BOOL isFolder = NO;
                 if (![[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isFolder] || !isFolder) {
                     return nil;
                 }
             }
+        }
+    }
+    if (asksForFolder) {
+        BOOL isFolder = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isFolder] || !isFolder) {
+            return nil;
         }
     }
     return resolvedPath;
