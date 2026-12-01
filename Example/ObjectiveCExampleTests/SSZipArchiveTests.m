@@ -27,6 +27,12 @@
 - (NSString *)_sanitizedPath;
 @end
 
+#if TARGET_OS_TV
+@interface SSZipArchive (HardLinksInsteadOfSymbolicLinks)
++ (void)_setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:(BOOL)always;
+@end
+#endif
+
 @implementation SSZipArchiveTests
 
 int twentyMB = 20 * 1024 * 1024;
@@ -451,6 +457,118 @@ int twentyMB = 20 * 1024 * 1024;
     BOOL folderIsSymbolicLink = folderAttributes[NSFileType] == NSFileTypeSymbolicLink;
     XCTAssertTrue(folderIsSymbolicLink, @"Relative symbolic links should persist from the original archive to the outputted files.");
 }
+
+#if TARGET_OS_TV
+
+// tvOS devices do not allow apps to create symbolic links. The Simulator does,
+// so these tests switch the hard link behavior on explicitly.
+
+- (void)testUnzippingRelativeSymlinksAsHardLinks {
+
+    NSString *resourceName = @"RelativeSymbolicLink";
+    NSString *zipPath = [[NSBundle bundleForClass:[self class]] pathForResource:resourceName ofType:@"zip"];
+    NSString *outputPath = [self _cachesPath:@"RelativeSymbolicLinkAsHardLinks"];
+
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:YES];
+    NSError *error = nil;
+    BOOL success = [SSZipArchive unzipFileAtPath:zipPath toDestination:outputPath overwrite:YES password:nil error:&error];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:NO];
+    XCTAssertTrue(success, @"unzip failure");
+    XCTAssertNil(error);
+
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *realFile = [outputPath stringByAppendingPathComponent:@"symlinkedFile"];
+    NSString *linkedFile = [NSString pathWithComponents:@[outputPath, @"symlinks", @"fileSymlink"]];
+    NSString *linkedFolder = [NSString pathWithComponents:@[outputPath, @"symlinks", @"folderSymlink"]];
+
+    NSDictionary *realFileAttributes = [fileManager attributesOfItemAtPath:realFile error:nil];
+    NSDictionary *linkedFileAttributes = [fileManager attributesOfItemAtPath:linkedFile error:nil];
+    XCTAssertEqualObjects(linkedFileAttributes[NSFileType], NSFileTypeRegular, @"The file link should be a regular file.");
+    XCTAssertEqualObjects(linkedFileAttributes[NSFileSystemFileNumber], realFileAttributes[NSFileSystemFileNumber], @"The file link should be a hard link to its target.");
+    XCTAssertEqualObjects([fileManager contentsAtPath:linkedFile], [fileManager contentsAtPath:realFile]);
+    XCTAssertEqual([[fileManager contentsAtPath:linkedFile] length], (NSUInteger)32);
+
+    NSDictionary *linkedFolderAttributes = [fileManager attributesOfItemAtPath:linkedFolder error:nil];
+    XCTAssertEqualObjects(linkedFolderAttributes[NSFileType], NSFileTypeDirectory, @"The folder link should be a directory.");
+
+    // unzipping into the same directory again replaces the hard links
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:YES];
+    success = [SSZipArchive unzipFileAtPath:zipPath toDestination:outputPath overwrite:YES password:nil error:&error];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:NO];
+    XCTAssertTrue(success, @"second unzip failure");
+    XCTAssertEqualObjects([fileManager attributesOfItemAtPath:linkedFile error:nil][NSFileType], NSFileTypeRegular);
+}
+
+- (void)testUnzippingLinkChainsAndFolderLinksAsHardLinks {
+
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *inputPath = [self _cachesPath:@"HardLinksInput"];
+    NSString *content = @"content of the real file";
+    NSString *realFile = [inputPath stringByAppendingPathComponent:@"real.txt"];
+    XCTAssertTrue([content writeToFile:realFile atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSString *folder = [inputPath stringByAppendingPathComponent:@"folder"];
+    NSString *links = [inputPath stringByAppendingPathComponent:@"links"];
+    XCTAssertTrue([fileManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil]);
+    XCTAssertTrue([fileManager createDirectoryAtPath:links withIntermediateDirectories:YES attributes:nil error:nil]);
+    XCTAssertTrue([@"inside" writeToFile:[folder stringByAppendingPathComponent:@"inside.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    // a link inside a folder that another link points to
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[folder stringByAppendingPathComponent:@"toReal"] withDestinationPath:@"../real.txt" error:nil]);
+    // a link, a link to that link, a link to a folder, a link through a folder link, a dangling link and two links to each other
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"first"] withDestinationPath:@"../real.txt" error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"second"] withDestinationPath:@"first" error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"folderLink"] withDestinationPath:@"../folder" error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"throughFolderLink"] withDestinationPath:@"folderLink/inside.txt" error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"dangling"] withDestinationPath:@"../missing.txt" error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"loopA"] withDestinationPath:@"loopB" error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:[links stringByAppendingPathComponent:@"loopB"] withDestinationPath:@"loopA" error:nil]);
+
+    NSString *archivePath = [[self _cachesPath:@"HardLinksArchive"] stringByAppendingPathComponent:@"links.zip"];
+    BOOL success = [SSZipArchive createZipFileAtPath:archivePath withContentsOfDirectory:inputPath keepParentDirectory:NO compressionLevel:-1 password:nil AES:NO progressHandler:nil keepSymlinks:YES];
+    XCTAssertTrue(success, @"create zip failure");
+
+    NSString *outputPath = [self _cachesPath:@"HardLinksOutput"];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:YES];
+    NSError *error = nil;
+    success = [SSZipArchive unzipFileAtPath:archivePath toDestination:outputPath overwrite:YES password:nil error:&error];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:NO];
+    XCTAssertTrue(success, @"unzip failure");
+    XCTAssertNil(error);
+
+    NSString *outputLinks = [outputPath stringByAppendingPathComponent:@"links"];
+    NSData *expected = [content dataUsingEncoding:NSUTF8StringEncoding];
+    for (NSString *name in @[@"first", @"second"]) {
+        NSString *path = [outputLinks stringByAppendingPathComponent:name];
+        XCTAssertEqualObjects([fileManager attributesOfItemAtPath:path error:nil][NSFileType], NSFileTypeRegular, @"%@ should be a regular file", name);
+        XCTAssertEqualObjects([fileManager contentsAtPath:path], expected, @"%@ should have the content of the real file", name);
+    }
+    NSString *folderLink = [outputLinks stringByAppendingPathComponent:@"folderLink"];
+    XCTAssertEqualObjects([fileManager attributesOfItemAtPath:folderLink error:nil][NSFileType], NSFileTypeDirectory);
+    XCTAssertEqualObjects([fileManager contentsAtPath:[folderLink stringByAppendingPathComponent:@"inside.txt"]], [@"inside" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects([fileManager contentsAtPath:[folderLink stringByAppendingPathComponent:@"toReal"]], expected, @"a link inside a linked folder should be there");
+    XCTAssertEqualObjects([fileManager contentsAtPath:[outputLinks stringByAppendingPathComponent:@"throughFolderLink"]], [@"inside" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqualObjects([fileManager contentsAtPath:[[outputPath stringByAppendingPathComponent:@"folder"] stringByAppendingPathComponent:@"toReal"]], expected);
+    for (NSString *name in @[@"dangling", @"loopA", @"loopB"]) {
+        XCTAssertNil([fileManager attributesOfItemAtPath:[outputLinks stringByAppendingPathComponent:name] error:nil], @"%@ should be left out", name);
+    }
+}
+
+- (void)testUnzippingSymlinkToOutsideOfDestinationAsHardLinkLeavesItOut {
+
+    NSString *zipPath = [[NSBundle bundleForClass:[self class]] pathForResource:@"SymbolicLink" ofType:@"zip"];
+    NSString *outputPath = [self _cachesPath:@"SymbolicLinkAsHardLink"];
+
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:YES];
+    NSError *error = nil;
+    BOOL success = [SSZipArchive unzipFileAtPath:zipPath toDestination:outputPath preserveAttributes:YES overwrite:YES symlinksValidWithin:nil nestedZipLevel:0 password:nil error:&error delegate:nil progressHandler:nil completionHandler:nil];
+    [SSZipArchive _setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:NO];
+    XCTAssertTrue(success, @"unzip failure");
+    XCTAssertNil(error);
+
+    NSString *link = [outputPath stringByAppendingPathComponent:@"SymbolicLink/Xcode.app"];
+    XCTAssertNil([[NSFileManager defaultManager] attributesOfItemAtPath:link error:nil], @"A link to a target outside of the destination should be left out.");
+}
+
+#endif
 
 - (void)testUnzippingWithUnicodeFilenameInside {
 

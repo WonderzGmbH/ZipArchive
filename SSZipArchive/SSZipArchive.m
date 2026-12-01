@@ -44,6 +44,14 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
 - (instancetype)init NS_DESIGNATED_INITIALIZER;
 @end
 
+#if TARGET_OS_TV
+// tvOS devices do not allow apps to create symbolic links: symlink() fails with EPERM there,
+// while the tvOS Simulator allows it. When that happens during unzipping, the link is created
+// as a hard link instead, see +_createHardLinksForLinks:withinDirectory:overwrite:error:.
+// This switch forces that behavior, so that it can be tested in the Simulator.
+static BOOL _alwaysCreatesHardLinksInsteadOfSymbolicLinks = NO;
+#endif
+
 @implementation SSZipArchive
 {
     /// path for zip file
@@ -412,6 +420,11 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
     
     NSInteger currentFileNumber = -1;
     NSError *unzippingError;
+#if TARGET_OS_TV
+    // Links that could not be created as symbolic links, as @[link path, absolute target path].
+    // They are created as hard links once all entries are written, because a link can precede its target.
+    NSMutableArray<NSArray<NSString *> *> *linksToCreateAsHardLinks = [NSMutableArray array];
+#endif
     do {
         currentFileNumber++;
         if (ret == MZ_END_OF_LIST) {
@@ -710,8 +723,20 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
                     }
                     
                     // Create the symbolic link (making sure it stays relative if it was relative before)
+#if TARGET_OS_TV
+                    int symlinkError = _alwaysCreatesHardLinksInsteadOfSymbolicLinks ? -1 :
+                                       symlink([destinationPath cStringUsingEncoding:NSUTF8StringEncoding],
+                                               [fullPath cStringUsingEncoding:NSUTF8StringEncoding]);
+                    if (symlinkError != 0 && (_alwaysCreatesHardLinksInsteadOfSymbolicLinks || errno == EPERM))
+                    {
+                        // Not permitted on tvOS devices: create a hard link once all entries are written
+                        [linksToCreateAsHardLinks addObject:@[fullPath, symlinkFullDestinationPath]];
+                        symlinkError = 0;
+                    }
+#else
                     int symlinkError = symlink([destinationPath cStringUsingEncoding:NSUTF8StringEncoding],
                                                [fullPath cStringUsingEncoding:NSUTF8StringEncoding]);
+#endif
                     
                     if (symlinkError != 0)
                     {
@@ -750,6 +775,16 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
     
     // Close
     unzClose(zip);
+    
+#if TARGET_OS_TV
+    if (success && linksToCreateAsHardLinks.count > 0) {
+        NSError *hardLinkError = nil;
+        if (![self _createHardLinksForLinks:linksToCreateAsHardLinks withinDirectory:destination overwrite:overwrite error:&hardLinkError]) {
+            success = NO;
+            unzippingError = hardLinkError;
+        }
+    }
+#endif
     
     // The process of decompressing the .zip archive causes the modification times on the folders
     // to be set to the present time. So, when we are done, they need to be explicitly set.
@@ -1185,6 +1220,78 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
 }
 
 #pragma mark - Private
+
+#if TARGET_OS_TV
++ (void)_setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:(BOOL)always
+{
+    _alwaysCreatesHardLinksInsteadOfSymbolicLinks = always;
+}
+
+/// Creates each link of `links` (@[link path, absolute target path]) as a hard link to its target.
+/// A target directory becomes a directory whose files are hard links. If hard-linking fails, the target is copied.
+///
+/// A link waits for other links of `links` that it depends on: its target, a directory above its target,
+/// or links inside its target directory. Links that only depend on each other are left out, and so is
+/// a link whose target does not exist or lies outside of `directory`.
++ (BOOL)_createHardLinksForLinks:(NSArray<NSArray<NSString *> *> *)links
+                 withinDirectory:(NSString *)directory
+                       overwrite:(BOOL)overwrite
+                           error:(NSError **)error
+{
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSMutableArray<NSArray<NSString *> *> *pendingLinks = [links mutableCopy];
+    BOOL madeProgress = YES;
+    while (pendingLinks.count > 0 && madeProgress) {
+        madeProgress = NO;
+        NSMutableArray<NSString *> *pendingLinkPaths = [NSMutableArray array];
+        for (NSArray<NSString *> *link in pendingLinks) {
+            [pendingLinkPaths addObject:[link[0] stringByStandardizingPath]];
+        }
+        for (NSArray<NSString *> *link in [pendingLinks copy]) {
+            NSString *linkPath = link[0];
+            NSString *targetPath = [link[1] stringByStandardizingPath];
+            NSString *targetDirectoryPrefix = [targetPath stringByAppendingString:@"/"];
+            
+            BOOL dependsOnPendingLink = NO;
+            for (NSString *pendingLinkPath in pendingLinkPaths) {
+                if ([targetPath isEqualToString:pendingLinkPath]
+                    || [targetPath hasPrefix:[pendingLinkPath stringByAppendingString:@"/"]]
+                    || [pendingLinkPath hasPrefix:targetDirectoryPrefix]) {
+                    dependsOnPendingLink = YES;
+                    break;
+                }
+            }
+            if (dependsOnPendingLink) {
+                continue;
+            }
+            madeProgress = YES;
+            [pendingLinks removeObject:link];
+            
+            if ([targetPath _escapesTargetDirectory:directory] || ![fileManager fileExistsAtPath:targetPath]) {
+                NSLog(@"[SSZipArchive] Leaving out link \"%@\": its target \"%@\" is missing or outside of the destination", linkPath, targetPath);
+                continue;
+            }
+            if ([fileManager fileExistsAtPath:linkPath]) {
+                if (!overwrite) {
+                    continue;
+                }
+                [fileManager removeItemAtPath:linkPath error:nil];
+            }
+            NSError *linkError = nil;
+            if (![fileManager linkItemAtPath:targetPath toPath:linkPath error:&linkError]
+                && ![fileManager copyItemAtPath:targetPath toPath:linkPath error:&linkError]) {
+                NSString *message = [NSString stringWithFormat:@"Failed to create a hard link at \"%@\" to \"%@\": %@", linkPath, targetPath, linkError.localizedDescription];
+                NSLog(@"[SSZipArchive] %@", message);
+                if (error) {
+                    *error = [NSError errorWithDomain:SSZipArchiveErrorDomain code:SSZipArchiveErrorCodeFailedToWriteFile userInfo:@{NSLocalizedDescriptionKey: message}];
+                }
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+#endif
 
 + (NSString *)_filenameStringWithCString:(const char *)filename
                          version_made_by:(uint16_t)version_made_by
