@@ -44,6 +44,21 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
 - (instancetype)init NS_DESIGNATED_INITIALIZER;
 @end
 
+#if TARGET_OS_TV
+// tvOS devices do not allow apps to create symbolic links: symlink() fails with EPERM there,
+// while the tvOS Simulator allows it. When that happens during unzipping, the link is created
+// as a hard link instead, see +_createHardLinksForLinkPaths:targets:withinDirectory:overwrite:error:.
+// This switch forces that behavior, so that it can be tested in the Simulator.
+static BOOL _alwaysCreatesHardLinksInsteadOfSymbolicLinks = NO;
+
+// The number of symbolic links the file system follows while it resolves one path (MAXSYMLINKS).
+static const NSInteger _maximumLinksInPath = 32;
+
+// Under this key of the thread's dictionary, the unzipping of an archive hands the links it will create as
+// hard links on to the call that unzips an archive inside of that archive.
+static NSString *const _linksOfOuterArchiveKey = @"SSZipArchiveLinksOfOuterArchive";
+#endif
+
 @implementation SSZipArchive
 {
     /// path for zip file
@@ -412,6 +427,28 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
     
     NSInteger currentFileNumber = -1;
     NSError *unzippingError;
+#if TARGET_OS_TV
+    // Links that could not be created as symbolic links: their paths in the order of the archive, and
+    // the path each of them points to. They are created as hard links once all entries are written,
+    // because a link can precede its target.
+    NSMutableOrderedSet<NSString *> *deferredLinkPaths = [NSMutableOrderedSet orderedSet];
+    NSMutableDictionary<NSString *, NSString *> *deferredLinkTargets = [NSMutableDictionary dictionary];
+    // The destination as the paths of the entries spell it: without the "/x" of an entry "x"
+    NSString *entriesDirectory = [destination stringByAppendingPathComponent:@"x"];
+    entriesDirectory = entriesDirectory.length > 2 ? [entriesDirectory substringToIndex:entriesDirectory.length - 2] : @"/";
+    // An archive inside of an archive is unzipped by a call from this method, and that call takes over the
+    // links and the destination of the outer archive: an entry of the inner archive can lead through a link
+    // of the outer one, and a link of the inner archive to an entry of the outer one. The links are
+    // created when the outermost archive is unzipped.
+    NSMutableDictionary *threadDictionary = [NSThread currentThread].threadDictionary;
+    NSDictionary<NSString *, id> *linksOfOuterArchive = threadDictionary[_linksOfOuterArchiveKey];
+    if (linksOfOuterArchive != nil) {
+        [threadDictionary removeObjectForKey:_linksOfOuterArchiveKey];
+        deferredLinkPaths = linksOfOuterArchive[@"paths"];
+        deferredLinkTargets = linksOfOuterArchive[@"targets"];
+        entriesDirectory = linksOfOuterArchive[@"directory"];
+    }
+#endif
     do {
         currentFileNumber++;
         if (ret == MZ_END_OF_LIST) {
@@ -499,6 +536,53 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
             }
             
             NSString *fullPath = [destination stringByAppendingPathComponent:strPath];
+#if TARGET_OS_TV
+            if (deferredLinkTargets.count > 0) {
+                // The entry goes where its path leads through the links that are not created yet, as it
+                // would through symbolic links: "link/file" is written into the folder that "link" points to.
+                // The path of a link is resolved up to its folder only.
+                NSString *resolvedPath = [self _pathByResolvingPath:fullPath
+                                                       throughLinks:deferredLinkTargets
+                                                    withinDirectory:entriesDirectory
+                                             followingLastComponent:!fileIsSymbolicLink];
+                BOOL leadsOutside = resolvedPath != nil && [resolvedPath _escapesTargetDirectory:entriesDirectory];
+                if (leadsOutside && symlinksValidWithin != nil && [resolvedPath _escapesTargetDirectory:symlinksValidWithin]) {
+                    // as for a link that points outside
+                    NSString *message = [NSString stringWithFormat:@"Entry escapes target directory through a link \"~%@\"", strPath];
+                    NSLog(@"[SSZipArchive] %@", message);
+                    unzippingError = [NSError errorWithDomain:SSZipArchiveErrorDomain code:SSZipArchiveErrorCodeSymlinkEscapesTargetDirectory userInfo:@{NSLocalizedDescriptionKey: message}];
+                    unzCloseCurrentFile(zip);
+                    success = NO;
+                    break;
+                }
+                if (resolvedPath != nil && !leadsOutside && !fileIsSymbolicLink) {
+                    NSString *pathOfEntry = [self _pathByResolvingPath:fullPath
+                                                          throughLinks:deferredLinkTargets
+                                                       withinDirectory:entriesDirectory
+                                                followingLastComponent:NO];
+                    if (pathOfEntry != nil && deferredLinkTargets[pathOfEntry] != nil) {
+                        // The entry is at the path of a link. A file is only written through a link into a
+                        // folder that is there, and a folder at the path of a link is the folder the link
+                        // leads to, or nothing.
+                        NSString *folderPath = isDirectory ? resolvedPath : resolvedPath.stringByDeletingLastPathComponent;
+                        BOOL isFolder = NO;
+                        if (![fileManager fileExistsAtPath:folderPath isDirectory:&isFolder] || !isFolder) {
+                            resolvedPath = nil;
+                        }
+                    }
+                }
+                if (resolvedPath == nil || leadsOutside) {
+                    // Nothing is written outside of the destination. Where the path leads nowhere (a loop
+                    // of links, ".." after a folder that is not there), it could not be written through
+                    // symbolic links either.
+                    NSLog(@"[SSZipArchive] Leaving out \"%@\": its path leads through links to nowhere or outside of the destination", strPath);
+                    unzCloseCurrentFile(zip);
+                    ret = unzGoToNextFile(zip);
+                    continue;
+                }
+                fullPath = resolvedPath;
+            }
+#endif
             NSError *err = nil;
             NSDictionary *directoryAttr;
             if (preserveAttributes) {
@@ -522,7 +606,18 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
                 NSLog(@"[SSZipArchive] Error: %@", err.localizedDescription);
             }
             
-            if ([fileManager fileExistsAtPath:fullPath] && !isDirectory && !overwrite) {
+            BOOL fileExists = [fileManager fileExistsAtPath:fullPath];
+#if TARGET_OS_TV
+            if (!fileExists && deferredLinkTargets[fullPath] != nil) {
+                // A link that is not created yet is there if what it leads to is there, as a symbolic link is.
+                NSString *linkedPath = [self _pathByResolvingPath:fullPath
+                                                     throughLinks:deferredLinkTargets
+                                                  withinDirectory:entriesDirectory
+                                           followingLastComponent:YES];
+                fileExists = linkedPath != nil && [fileManager fileExistsAtPath:linkedPath];
+            }
+#endif
+            if (fileExists && !isDirectory && !overwrite) {
                 //FIXME: couldBe CRC Check?
                 unzCloseCurrentFile(zip);
                 ret = unzGoToNextFile(zip);
@@ -561,6 +656,29 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
                     if (fp) {
                         fclose(fp);
                         
+#if TARGET_OS_TV
+                        BOOL unzippedNestedArchive = NO;
+                        if (nestedZipLevel && [fullPath.pathExtension.lowercaseString isEqualToString:@"zip"]) {
+                            // hand the links on to the call that unzips the inner archive
+                            [NSThread currentThread].threadDictionary[_linksOfOuterArchiveKey] = @{@"paths": deferredLinkPaths,
+                                                                                                    @"targets": deferredLinkTargets,
+                                                                                                    @"directory": entriesDirectory};
+                            unzippedNestedArchive = [self unzipFileAtPath:fullPath
+                                                            toDestination:fullPath.stringByDeletingLastPathComponent
+                                                       preserveAttributes:preserveAttributes
+                                                                overwrite:overwrite
+                                                      symlinksValidWithin:symlinksValidWithin
+                                                           nestedZipLevel:nestedZipLevel - 1
+                                                                 password:password
+                                                                    error:nil
+                                                                 delegate:nil
+                                                          progressHandler:nil
+                                                        completionHandler:nil];
+                            // in case the call ended before it took them over
+                            [[NSThread currentThread].threadDictionary removeObjectForKey:_linksOfOuterArchiveKey];
+                        }
+                        if (unzippedNestedArchive) {
+#else
                         if (nestedZipLevel
                             && [fullPath.pathExtension.lowercaseString isEqualToString:@"zip"]
                             && [self unzipFileAtPath:fullPath
@@ -574,6 +692,7 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
                                             delegate:nil
                                      progressHandler:nil
                                    completionHandler:nil]) {
+#endif
                             [directoriesModificationDates removeLastObject];
                             [[NSFileManager defaultManager] removeItemAtPath:fullPath error:nil];
                         } else if (preserveAttributes) {
@@ -699,6 +818,19 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
                         {
                             NSError *localError = nil;
                             BOOL removeSuccess = [fileManager removeItemAtPath:fullPath error:&localError];
+#if TARGET_OS_TV
+                            if (removeSuccess && deferredLinkPaths.count > 0)
+                            {
+                                // The links inside of a folder go with it, as symbolic links do.
+                                NSString *folderPrefix = [fullPath stringByAppendingString:@"/"];
+                                for (NSString *linkPath in [deferredLinkPaths.array copy]) {
+                                    if ([linkPath hasPrefix:folderPrefix]) {
+                                        [deferredLinkPaths removeObject:linkPath];
+                                        [deferredLinkTargets removeObjectForKey:linkPath];
+                                    }
+                                }
+                            }
+#endif
                             if (!removeSuccess)
                             {
                                 NSString *message = [NSString stringWithFormat:@"Failed to delete existing symbolic link at \"%@\"", localError.localizedDescription];
@@ -710,8 +842,36 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
                     }
                     
                     // Create the symbolic link (making sure it stays relative if it was relative before)
+#if TARGET_OS_TV
+                    int symlinkError = _alwaysCreatesHardLinksInsteadOfSymbolicLinks ? -1 :
+                                       symlink([destinationPath cStringUsingEncoding:NSUTF8StringEncoding],
+                                               [fullPath cStringUsingEncoding:NSUTF8StringEncoding]);
+                    if (symlinkError != 0 && (_alwaysCreatesHardLinksInsteadOfSymbolicLinks || errno == EPERM))
+                    {
+                        // Not permitted on tvOS devices: create a hard link once all entries are written
+                        NSString *linkPath = fullPath;
+                        if (deferredLinkTargets.count == 0) {
+                            // The first link: spell its path like the paths that are resolved through the links.
+                            linkPath = [self _pathByResolvingPath:fullPath
+                                                     throughLinks:deferredLinkTargets
+                                                  withinDirectory:entriesDirectory
+                                           followingLastComponent:NO] ?: fullPath;
+                        }
+                        // A later link at the same path replaces the earlier one. Without overwriting, the
+                        // earlier one stays, also while what it points to is not there yet.
+                        if (overwrite || deferredLinkTargets[linkPath] == nil) {
+                            [deferredLinkPaths removeObject:linkPath];
+                            [deferredLinkPaths addObject:linkPath];
+                            // "/" at the end of the target asks for a folder; composing the full path dropped it
+                            BOOL targetLostSlash = [destinationPath hasSuffix:@"/"] && ![symlinkFullDestinationPath hasSuffix:@"/"];
+                            deferredLinkTargets[linkPath] = targetLostSlash ? [symlinkFullDestinationPath stringByAppendingString:@"/"] : symlinkFullDestinationPath;
+                        }
+                        symlinkError = 0;
+                    }
+#else
                     int symlinkError = symlink([destinationPath cStringUsingEncoding:NSUTF8StringEncoding],
                                                [fullPath cStringUsingEncoding:NSUTF8StringEncoding]);
+#endif
                     
                     if (symlinkError != 0)
                     {
@@ -750,6 +910,16 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
     
     // Close
     unzClose(zip);
+    
+#if TARGET_OS_TV
+    if (success && linksOfOuterArchive == nil && deferredLinkPaths.count > 0) {
+        NSError *hardLinkError = nil;
+        if (![self _createHardLinksForLinkPaths:deferredLinkPaths targets:deferredLinkTargets withinDirectory:entriesDirectory overwrite:overwrite error:&hardLinkError]) {
+            success = NO;
+            unzippingError = hardLinkError;
+        }
+    }
+#endif
     
     // The process of decompressing the .zip archive causes the modification times on the folders
     // to be set to the present time. So, when we are done, they need to be explicitly set.
@@ -1185,6 +1355,312 @@ static bool filenameIsDirectory(const char *filename, uint16_t size)
 }
 
 #pragma mark - Private
+
+#if TARGET_OS_TV
++ (void)_setAlwaysCreatesHardLinksInsteadOfSymbolicLinks:(BOOL)always
+{
+    _alwaysCreatesHardLinksInsteadOfSymbolicLinks = always;
+}
+
+/// `path` as the file system would resolve it if each link of `links` (path of the link to the path it
+/// points to) were a symbolic link: a link in the path is replaced by where it leads, and ".." then is the
+/// folder above that. The last component is only followed if `followingLastComponent` is YES.
+///
+/// Paths below `directory` are resolved from there; `directory` itself, which has no "/" at its end, is
+/// taken as it is. Returns nil if the file system could not resolve the path: it runs through more links
+/// than the file system follows, as in a loop of links, or it leads on from a link or with ".." where there
+/// is no folder.
++ (nullable NSString *)_pathByResolvingPath:(NSString *)path
+                               throughLinks:(NSDictionary<NSString *, NSString *> *)links
+                            withinDirectory:(NSString *)directory
+                     followingLastComponent:(BOOL)followingLastComponent
+{
+    NSInteger remainingLinks = _maximumLinksInPath;
+    return [self _pathByResolvingPath:path isTargetOfLink:NO throughLinks:links withinDirectory:directory followingLastComponent:followingLastComponent remainingLinks:&remainingLinks];
+}
+
+/// A target of a link that ends with "/" or "/." asks for a folder; the path of an entry does not, because
+/// the entry of a folder ends that way before the folder is there.
++ (nullable NSString *)_pathByResolvingPath:(NSString *)path
+                             isTargetOfLink:(BOOL)isTargetOfLink
+                               throughLinks:(NSDictionary<NSString *, NSString *> *)links
+                            withinDirectory:(NSString *)directory
+                     followingLastComponent:(BOOL)followingLastComponent
+                             remainingLinks:(NSInteger *)remainingLinks
+{
+    NSString *resolvedPath = [path hasPrefix:@"/"] ? @"/" : @"";
+    NSString *directoryPrefix = [directory hasSuffix:@"/"] ? directory : [directory stringByAppendingString:@"/"];
+    if ([path isEqualToString:directory]) {
+        return directory;
+    } else if ([path hasPrefix:directoryPrefix]) {
+        resolvedPath = directory;
+        path = [path substringFromIndex:directoryPrefix.length];
+    }
+    NSArray<NSString *> *components = [path componentsSeparatedByString:@"/"];
+    NSInteger lastIndex = (NSInteger)components.count - 1;
+    while (lastIndex >= 0 && (components[lastIndex].length == 0 || [components[lastIndex] isEqualToString:@"."])) {
+        lastIndex--;
+    }
+    BOOL asksForFolder = isTargetOfLink && lastIndex >= 0 && lastIndex < (NSInteger)components.count - 1;
+    for (NSInteger index = 0; index <= lastIndex; index++) {
+        NSString *component = components[index];
+        if (component.length == 0 || [component isEqualToString:@"."]) {
+            continue;
+        }
+        if ([component isEqualToString:@".."]) {
+            // ".." only leads on from a folder that is there
+            BOOL isFolder = NO;
+            if (![[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isFolder] || !isFolder) {
+                return nil;
+            }
+            resolvedPath = resolvedPath.stringByDeletingLastPathComponent;
+            continue;
+        }
+        resolvedPath = [resolvedPath stringByAppendingPathComponent:component];
+        BOOL isLastComponent = index == lastIndex && !asksForFolder;
+        if (isLastComponent && !followingLastComponent) {
+            break;
+        }
+        NSString *target = links[resolvedPath];
+        if (target != nil) {
+            *remainingLinks -= 1;
+            if (*remainingLinks < 0) {
+                return nil;
+            }
+            resolvedPath = [self _pathByResolvingPath:target isTargetOfLink:YES throughLinks:links withinDirectory:directory followingLastComponent:YES remainingLinks:remainingLinks];
+            if (resolvedPath == nil) {
+                return nil;
+            }
+            if (!isLastComponent) {
+                // the path only leads on through a link to a folder that is there
+                BOOL isFolder = NO;
+                if (![[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isFolder] || !isFolder) {
+                    return nil;
+                }
+            }
+        }
+    }
+    if (asksForFolder) {
+        BOOL isFolder = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isFolder] || !isFolder) {
+            return nil;
+        }
+    }
+    return resolvedPath;
+}
+
+/// Creates the links that could not be created as symbolic links as hard links.
+///
+/// `linkTargets` maps the path of each link to the path it points to, and `linkPaths` holds the paths of the
+/// links in the order of the archive, all below `directory`, which has no "/" at its end.
+///
+/// A link leads where the file system would follow a symbolic link in its place, also through other links
+/// of `linkTargets`. A file there is hard-linked; a folder becomes a folder whose files are hard links,
+/// after the links inside that folder are created. If hard-linking fails, the target is copied.
+///
+/// Left out are the links that the file system could not follow either (to a missing target or in a loop of
+/// links), links to a target outside of `directory`, and links to a folder that would have to contain
+/// itself: a link inside the folder it points to, and links to folders that hold a link to each other,
+/// directly or through further links. A link to a folder that holds a link which is left out is created
+/// without that link.
++ (BOOL)_createHardLinksForLinkPaths:(NSOrderedSet<NSString *> *)linkPaths
+                             targets:(NSDictionary<NSString *, NSString *> *)linkTargets
+                     withinDirectory:(NSString *)directory
+                           overwrite:(BOOL)overwrite
+                               error:(NSError **)error
+{
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    
+    // Where each link leads. The links to a folder are also kept by that folder.
+    NSMutableArray<NSString *> *links = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *resolvedTargets = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *folderLinksByTarget = [NSMutableDictionary dictionary];
+    for (NSString *linkPath in linkPaths) {
+        NSString *target = [self _pathByResolvingPath:linkPath throughLinks:linkTargets withinDirectory:directory followingLastComponent:YES];
+        BOOL targetIsFolder = NO;
+        if (target == nil || [target _escapesTargetDirectory:directory] || [linkPath _escapesTargetDirectory:directory]
+            || ![fileManager fileExistsAtPath:target isDirectory:&targetIsFolder]) {
+            NSLog(@"[SSZipArchive] Leaving out link \"%@\": its target is missing, in a loop of links or outside of the destination", linkPath);
+            continue;
+        }
+        if (targetIsFolder && [linkPath hasPrefix:[target hasSuffix:@"/"] ? target : [target stringByAppendingString:@"/"]]) {
+            NSLog(@"[SSZipArchive] Leaving out link \"%@\": the folder it points to contains the link", linkPath);
+            continue;
+        }
+        [links addObject:linkPath];
+        resolvedTargets[linkPath] = target;
+        if (targetIsFolder) {
+            NSMutableArray<NSString *> *folderLinks = folderLinksByTarget[target];
+            if (folderLinks == nil) {
+                folderLinks = [NSMutableArray array];
+                folderLinksByTarget[target] = folderLinks;
+            }
+            [folderLinks addObject:linkPath];
+        }
+    }
+    
+    // The links to the folders that `linkPath` is in, from its own folder up to `directory`.
+    NSArray<NSString *> *(^linksToFoldersAroundLink)(NSString *) = ^(NSString *linkPath) {
+        NSMutableArray<NSString *> *folderLinks = [NSMutableArray array];
+        NSString *folder = linkPath.stringByDeletingLastPathComponent;
+        while (folder.length >= directory.length) {
+            [folderLinks addObjectsFromArray:folderLinksByTarget[folder] ?: @[]];
+            if (folder.length == directory.length) {
+                break;
+            }
+            folder = folder.stringByDeletingLastPathComponent;
+        }
+        return folderLinks;
+    };
+    
+    // A link to a folder waits for the links inside that folder, so that it gets them too.
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *linksInsideTarget = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *numbersOfLinksToWaitFor = [NSMutableDictionary dictionary];
+    for (NSString *linkPath in links) {
+        for (NSString *folderLink in linksToFoldersAroundLink(linkPath)) {
+            NSMutableArray<NSString *> *linksInside = linksInsideTarget[folderLink];
+            if (linksInside == nil) {
+                linksInside = [NSMutableArray array];
+                linksInsideTarget[folderLink] = linksInside;
+            }
+            [linksInside addObject:linkPath];
+            numbersOfLinksToWaitFor[folderLink] = @(numbersOfLinksToWaitFor[folderLink].integerValue + 1);
+        }
+    }
+    
+    // The links that are created or left out, and the ones to create next.
+    NSMutableSet<NSString *> *finishedLinks = [NSMutableSet set];
+    NSMutableArray<NSString *> *linksToCreate = [NSMutableArray array];
+    // Appends the links to folders that only waited for `linkPath`.
+    void (^stopWaitingForLink)(NSString *) = ^(NSString *linkPath) {
+        for (NSString *folderLink in linksToFoldersAroundLink(linkPath)) {
+            NSInteger numberOfLinksToWaitFor = numbersOfLinksToWaitFor[folderLink].integerValue - 1;
+            numbersOfLinksToWaitFor[folderLink] = @(numberOfLinksToWaitFor);
+            if (numberOfLinksToWaitFor == 0 && ![finishedLinks containsObject:folderLink]) {
+                [linksToCreate addObject:folderLink];
+            }
+        }
+    };
+    
+    for (NSString *linkPath in links) {
+        if (numbersOfLinksToWaitFor[linkPath] == nil) {
+            [linksToCreate addObject:linkPath];
+        }
+    }
+    NSUInteger index = 0;
+    while (finishedLinks.count < links.count) {
+        // linksToCreate grows while the links inside of folders are created
+        for (; index < linksToCreate.count; index++) {
+            NSString *linkPath = linksToCreate[index];
+            NSString *target = resolvedTargets[linkPath];
+            
+            BOOL keepsExistingItem = NO;
+            if ([fileManager attributesOfItemAtPath:linkPath error:nil] != nil) {
+                if (overwrite) {
+                    [fileManager removeItemAtPath:linkPath error:nil];
+                } else {
+                    keepsExistingItem = YES;
+                }
+            }
+            NSError *linkError = nil;
+            if (!keepsExistingItem
+                && ![fileManager linkItemAtPath:target toPath:linkPath error:&linkError]
+                && ![fileManager copyItemAtPath:target toPath:linkPath error:&linkError]) {
+                NSString *message = [NSString stringWithFormat:@"Failed to create a hard link at \"%@\" to \"%@\": %@", linkPath, target, linkError.localizedDescription];
+                NSLog(@"[SSZipArchive] %@", message);
+                if (error) {
+                    *error = [NSError errorWithDomain:SSZipArchiveErrorDomain code:SSZipArchiveErrorCodeFailedToWriteFile userInfo:@{NSLocalizedDescriptionKey: message}];
+                }
+                return NO;
+            }
+            [finishedLinks addObject:linkPath];
+            stopWaitingForLink(linkPath);
+        }
+        if (finishedLinks.count == links.count) {
+            break;
+        }
+        
+        // The links that are left wait for links that wait for them, directly or through other links: their
+        // folders would have to contain themselves. Those are left out. A link that only waits for one
+        // of them is created without it.
+        NSMutableArray<NSString *> *waitingLinks = [NSMutableArray array];
+        for (NSString *linkPath in links) {
+            if (![finishedLinks containsObject:linkPath]) {
+                [waitingLinks addObject:linkPath];
+            }
+        }
+        NSSet<NSString *> *waitingLinkSet = [NSSet setWithArray:waitingLinks];
+        
+        // First, the links in the order in which a search through the links they wait for is done with them.
+        NSMutableArray<NSString *> *searchedLinks = [NSMutableArray array];
+        NSMutableSet<NSString *> *visitedLinks = [NSMutableSet set];
+        for (NSString *firstLink in waitingLinks) {
+            if ([visitedLinks containsObject:firstLink]) {
+                continue;
+            }
+            NSMutableArray<NSString *> *searchPath = [NSMutableArray arrayWithObject:firstLink];
+            NSMutableArray<NSNumber *> *nextIndexes = [NSMutableArray arrayWithObject:@0];
+            [visitedLinks addObject:firstLink];
+            while (searchPath.count > 0) {
+                NSString *linkPath = searchPath.lastObject;
+                NSArray<NSString *> *linksInside = linksInsideTarget[linkPath];
+                NSUInteger nextIndex = nextIndexes.lastObject.unsignedIntegerValue;
+                if (nextIndex < linksInside.count) {
+                    nextIndexes[nextIndexes.count - 1] = @(nextIndex + 1);
+                    NSString *linkInside = linksInside[nextIndex];
+                    if ([waitingLinkSet containsObject:linkInside] && ![visitedLinks containsObject:linkInside]) {
+                        [visitedLinks addObject:linkInside];
+                        [searchPath addObject:linkInside];
+                        [nextIndexes addObject:@0];
+                    }
+                } else {
+                    [searchPath removeLastObject];
+                    [nextIndexes removeLastObject];
+                    [searchedLinks addObject:linkPath];
+                }
+            }
+        }
+        // Then, from the last of them backwards: the links that wait for a link, directly or through other
+        // links, and are not in a group yet, wait for each other with it.
+        NSMutableSet<NSString *> *groupedLinks = [NSMutableSet set];
+        NSMutableSet<NSString *> *linksToLeaveOut = [NSMutableSet set];
+        for (NSString *firstLink in searchedLinks.reverseObjectEnumerator) {
+            if ([groupedLinks containsObject:firstLink]) {
+                continue;
+            }
+            NSMutableArray<NSString *> *group = [NSMutableArray array];
+            NSMutableArray<NSString *> *linksToVisit = [NSMutableArray arrayWithObject:firstLink];
+            [groupedLinks addObject:firstLink];
+            while (linksToVisit.count > 0) {
+                NSString *linkPath = linksToVisit.lastObject;
+                [linksToVisit removeLastObject];
+                [group addObject:linkPath];
+                for (NSString *folderLink in linksToFoldersAroundLink(linkPath)) {
+                    if ([waitingLinkSet containsObject:folderLink] && ![groupedLinks containsObject:folderLink]) {
+                        [groupedLinks addObject:folderLink];
+                        [linksToVisit addObject:folderLink];
+                    }
+                }
+            }
+            if (group.count > 1) {
+                [linksToLeaveOut addObjectsFromArray:group];
+            }
+        }
+        if (linksToLeaveOut.count == 0) {
+            // not reached: links can only all wait if some of them wait for each other
+            break;
+        }
+        [finishedLinks unionSet:linksToLeaveOut];
+        for (NSString *linkPath in waitingLinks) {
+            if ([linksToLeaveOut containsObject:linkPath]) {
+                NSLog(@"[SSZipArchive] Leaving out link \"%@\": the folder it points to holds a link back to the folder of this link", linkPath);
+                stopWaitingForLink(linkPath);
+            }
+        }
+    }
+    return YES;
+}
+#endif
 
 + (NSString *)_filenameStringWithCString:(const char *)filename
                          version_made_by:(uint16_t)version_made_by
